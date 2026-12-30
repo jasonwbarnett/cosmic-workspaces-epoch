@@ -88,3 +88,50 @@ impl Interface {
         )
     }
 }
+
+/// Client for the regular workspaces view, used by the app expose variant so
+/// only one of the two is open at a time.
+#[zbus::proxy(
+    interface = "com.system76.CosmicWorkspaces",
+    default_service = "com.system76.CosmicWorkspaces",
+    default_path = "/com/system76/CosmicWorkspaces"
+)]
+trait WorkspacesView {
+    #[zbus(no_autostart)]
+    fn hide(&self) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn shown(&self) -> zbus::Result<()>;
+}
+
+pub async fn hide_workspaces_view(conn: zbus::Connection) {
+    let res = async { WorkspacesViewProxy::new(&conn).await?.hide().await }.await;
+    if let Err(err) = res {
+        log::debug!("Could not hide the workspaces view: {err}");
+    }
+}
+
+/// Emits `Event::Hide` whenever the regular workspaces view opens
+pub fn workspaces_view_subscription(conn: zbus::Connection) -> iced::Subscription<Event> {
+    #[derive(Clone)]
+    struct Wrapper(zbus::Connection);
+
+    impl Hash for Wrapper {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            TypeId::of::<Wrapper>().hash(state);
+        }
+    }
+    iced::Subscription::run_with(Wrapper(conn), |Wrapper(conn)| {
+        let conn = conn.clone();
+        iced::futures::stream::once(async move {
+            let shown = async { WorkspacesViewProxy::new(&conn).await?.receive_shown().await };
+            shown
+                .await
+                .inspect_err(|err| log::error!("Could not watch the workspaces view: {err}"))
+                .ok()
+        })
+        .filter_map(|stream| async { stream })
+        .flatten()
+        .map(|_| Event::Hide)
+    })
+}

@@ -220,6 +220,8 @@ struct App {
     drop_target: Option<DropTarget>,
     scroll: DiscreteScrollState,
     dbus_interface: Option<dbus::Interface>,
+    /// Only set in the app expose variant
+    dbus_conn: Option<zbus::Connection>,
     panel_configs: HashMap<String, Option<CosmicPanelConfig>>,
     action_on_typing_activated: bool,
     rectangle_tracker: Option<RectangleTracker<RectId>>,
@@ -316,6 +318,9 @@ impl App {
                 self.expose_app_id = self.focused_app_id();
                 if self.expose_app_id.is_none() {
                     return Task::none();
+                }
+                if let Some(conn) = self.dbus_conn.clone() {
+                    tokio::spawn(dbus::hide_workspaces_view(conn));
                 }
             }
             self.visible = true;
@@ -1070,6 +1075,8 @@ impl Application for App {
             Msg::DBus(evt) => {
                 return match evt {
                     dbus::Event::Show => self.show(),
+                    // Already closed, when the other view opens on its own
+                    dbus::Event::Hide if APP_EXPOSE && !self.visible => Task::none(),
                     dbus::Event::Hide => self.hide(),
                 };
             }
@@ -1124,6 +1131,7 @@ impl Application for App {
     fn dbus_connection(&mut self, conn: zbus::Connection) -> Task<cosmic::Action<Msg>> {
         if APP_EXPOSE {
             // The show/hide interface belongs to the regular workspaces view
+            self.dbus_conn = Some(conn);
             return Task::none();
         }
         Task::perform(dbus::Interface::new(conn), Msg::DbusInterface).map(cosmic::Action::App)
@@ -1203,6 +1211,9 @@ impl Application for App {
         }
         if let Some(interface) = &self.dbus_interface {
             subscriptions.push(interface.subscription().map(Msg::DBus));
+        }
+        if let Some(conn) = self.dbus_conn.clone() {
+            subscriptions.push(dbus::workspaces_view_subscription(conn).map(Msg::DBus));
         }
         subscriptions.push(panel_subscriptions(self.panel_configs.keys()));
         iced::Subscription::batch(subscriptions)
