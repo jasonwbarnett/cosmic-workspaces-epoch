@@ -67,12 +67,61 @@ where
     .into()
 }
 
+/// Whether the window belongs on this output, on whichever workspace it is
+fn toplevel_on_output(app: &App, toplevel: &Toplevel, output: &wl_output::WlOutput) -> bool {
+    let mut workspaces = toplevel
+        .info
+        .workspace
+        .iter()
+        .filter_map(|w| app.workspaces.for_handle(w))
+        .peekable();
+    if workspaces.peek().is_some() {
+        workspaces.any(|w| w.outputs.contains(output))
+    } else {
+        toplevel.info.output.contains(output)
+    }
+}
+
+/// Only the windows of one app, without the workspaces bar
+fn app_expose_surface<'a>(
+    app: &'a App,
+    surface: &'a LayerSurface,
+    window_id: window::Id,
+    rectangle_track: &rectangle_tracker::RectangleTracker<RectId>,
+) -> cosmic::Element<'a, Msg> {
+    let entries = app
+        .toplevels
+        .0
+        .iter()
+        .filter(|t| {
+            app.expose_app_id.as_ref() == Some(&t.info.app_id)
+                && toplevel_on_output(app, t, &surface.output)
+        })
+        .map(|t| toplevel_preview(t, false, window_id, rectangle_track))
+        .collect();
+    let toplevels = widget::mouse_area(
+        widget::container(crate::widgets::toplevels(entries))
+            .align_x(Alignment::Center)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(48),
+    )
+    .on_press(Msg::Close);
+    widget::container(widget::layer_container(toplevels))
+        .padding(app.panel_regions(&surface.output))
+        .into()
+}
+
 pub(crate) fn layer_surface<'a>(
     app: &'a App,
     surface: &'a LayerSurface,
     window_id: window::Id,
     rectangle_track: &rectangle_tracker::RectangleTracker<RectId>,
 ) -> cosmic::Element<'a, Msg> {
+    if crate::APP_EXPOSE {
+        return app_expose_surface(app, surface, window_id, rectangle_track);
+    }
+
     let mut drag_toplevel = None;
     let mut drag_workspace = None;
     match &app.drag_surface {

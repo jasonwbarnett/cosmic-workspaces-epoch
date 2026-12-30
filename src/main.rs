@@ -3,6 +3,7 @@
 
 #![allow(clippy::single_match)]
 
+use cctk::cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1;
 use cctk::cosmic_protocols::toplevel_management::v1::client::zcosmic_toplevel_manager_v1;
 use cctk::cosmic_protocols::workspace::v2::client::zcosmic_workspace_handle_v2;
 use cctk::sctk::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
@@ -52,6 +53,10 @@ mod dnd;
 mod utils;
 mod widgets;
 use dnd::{DragSurface, DragToplevel, DragWorkspace, DropTarget};
+
+/// Show only the windows of the focused app, instead of all workspaces. Has its
+/// own app id, so it can run next to the regular `cosmic-workspaces`.
+const APP_EXPOSE: bool = cfg!(feature = "app-expose");
 
 const SCROLL_RATE_LIMIT: Duration = Duration::from_millis(200);
 
@@ -159,6 +164,14 @@ struct Toplevel {
     pub pending_move: Option<ExtWorkspaceHandleV1>,
 }
 
+impl Toplevel {
+    fn is_activated(&self) -> bool {
+        self.info
+            .state
+            .contains(&zcosmic_toplevel_handle_v1::State::Activated)
+    }
+}
+
 #[derive(Clone)]
 struct Output {
     handle: wl_output::WlOutput,
@@ -212,6 +225,10 @@ struct App {
     rectangle_tracker: Option<RectangleTracker<RectId>>,
     rects: HashMap<RectId, Rectangle>,
     sub_ctr: u128,
+    /// Window that most recently became activated
+    last_activated: Option<ExtForeignToplevelHandleV1>,
+    /// App whose windows are shown, in the app expose variant
+    expose_app_id: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -295,6 +312,12 @@ impl App {
 
     fn show(&mut self) -> Task<cosmic::Action<Msg>> {
         if !self.visible {
+            if APP_EXPOSE {
+                self.expose_app_id = self.focused_app_id();
+                if self.expose_app_id.is_none() {
+                    return Task::none();
+                }
+            }
             self.visible = true;
             let outputs = self.outputs.clone();
             let cmd = Task::batch(
@@ -315,6 +338,18 @@ impl App {
         } else {
             Task::none()
         }
+    }
+
+    /// App id of the focused window. More than one window can be marked as
+    /// activated, so prefer the one that was activated last.
+    fn focused_app_id(&self) -> Option<String> {
+        let mut activated = self.toplevels.0.iter().filter(|t| t.is_activated());
+        let first = activated.clone().next();
+        activated
+            .find(|t| Some(&t.handle) == self.last_activated.as_ref())
+            .or(first)
+            .map(|t| t.info.app_id.clone())
+            .filter(|app_id| !app_id.is_empty())
     }
 
     // Close all shell surfaces
@@ -379,7 +414,9 @@ impl App {
 
     fn update_capture_filter(&mut self) {
         let mut capture_filter = backend::CaptureFilter::default();
-        if self.visible {
+        if self.visible && APP_EXPOSE {
+            capture_filter.toplevels_with_app_id = self.expose_app_id.clone();
+        } else if self.visible {
             capture_filter.workspaces_on_outputs =
                 self.outputs.iter().map(|x| x.handle.clone()).collect();
             capture_filter.toplevels_on_workspaces = self
@@ -484,10 +521,11 @@ impl App {
                             .as_ref()
                             .is_some_and(|t| *t == ext_foreign_toplevel_handle_v1.id()),
                     }) || id.id != *cur_window
-                        || id
-                            .workspaces_id
-                            .as_ref()
-                            .is_some_and(|l| !l.iter().any(|o| *o == workspace_handle))
+                        || (!APP_EXPOSE
+                            && id
+                                .workspaces_id
+                                .as_ref()
+                                .is_some_and(|l| !l.iter().any(|o| *o == workspace_handle)))
                     {
                         return None;
                     }
@@ -528,7 +566,11 @@ impl Application for App {
     type Message = Msg;
     type Executor = cosmic::SingleThreadExecutor;
     type Flags = Args;
-    const APP_ID: &'static str = "com.system76.CosmicWorkspaces";
+    const APP_ID: &'static str = if APP_EXPOSE {
+        "io.github.jasonwbarnett.CosmicAppExpose"
+    } else {
+        "com.system76.CosmicWorkspaces"
+    };
 
     fn init(mut core: cosmic::app::Core, _flags: Self::Flags) -> (Self, Task<cosmic::Action<Msg>>) {
         core.set_app_type(cosmic::core::AppType::System);
@@ -675,13 +717,17 @@ impl Application for App {
                             move |path| Msg::UpdateToplevelIcon(app_id.clone(), path),
                         )
                         .map(cosmic::Action::App);
-                        self.toplevels.0.push(Toplevel {
+                        let toplevel = Toplevel {
                             icon: None,
                             handle,
                             info,
                             img: None,
                             pending_move: None,
-                        });
+                        };
+                        if toplevel.is_activated() {
+                            self.last_activated = Some(toplevel.handle.clone());
+                        }
+                        self.toplevels.0.push(toplevel);
                         // Close workspaces view if a window spawns while open
                         #[cfg(not(feature = "mock-backend"))]
                         if self.visible {
@@ -712,7 +758,11 @@ impl Application for App {
                             {
                                 toplevel.pending_move = None;
                             }
+                            let was_activated = toplevel.is_activated();
                             toplevel.info = info;
+                            if toplevel.is_activated() && !was_activated {
+                                self.last_activated = Some(handle.clone());
+                            }
 
                             tasks.push(task);
                         }
@@ -1032,6 +1082,7 @@ impl Application for App {
             Msg::PanelConfig(config) => {
                 self.panel_configs.insert(config.name.clone(), Some(config));
             }
+            Msg::ActionOnTyping(_) if APP_EXPOSE => {}
             Msg::ActionOnTyping(input) => {
                 let cmd = match self.conf.workspace_config.action_on_typing {
                     cosmic_comp_config::workspace::Action::None => return Task::none(),
@@ -1071,6 +1122,10 @@ impl Application for App {
     }
 
     fn dbus_connection(&mut self, conn: zbus::Connection) -> Task<cosmic::Action<Msg>> {
+        if APP_EXPOSE {
+            // The show/hide interface belongs to the regular workspaces view
+            return Task::none();
+        }
         Task::perform(dbus::Interface::new(conn), Msg::DbusInterface).map(cosmic::Action::App)
     }
 

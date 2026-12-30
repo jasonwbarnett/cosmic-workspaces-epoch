@@ -51,6 +51,8 @@ wgpu = ["libcosmic/wgpu"]
 force-shm-screencopy = []
 no-subsurfaces = ["force-shm-screencopy"]
 mock-backend = []
+# Build the "app expose" variant: only the focused app's windows, own app id
+app-expose = []
 
 [profile.dev]
 # Not usable at opt-level 0, at least with software renderer

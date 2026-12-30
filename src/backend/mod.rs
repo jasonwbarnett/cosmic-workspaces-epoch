@@ -38,6 +38,8 @@ pub use mock::{
 pub struct CaptureFilter {
     pub workspaces_on_outputs: Vec<wl_output::WlOutput>,
     pub toplevels_on_workspaces: Vec<ExtWorkspaceHandleV1>,
+    /// Match toplevels of this app, on any workspace
+    pub toplevels_with_app_id: Option<String>,
 }
 
 impl CaptureFilter {
@@ -51,6 +53,9 @@ impl CaptureFilter {
     }
 
     pub fn toplevel_matches(&self, info: &ToplevelInfo) -> bool {
+        if self.toplevels_with_app_id.as_ref() == Some(&info.app_id) {
+            return true;
+        }
         info.workspace
             .iter()
             .any(|workspace| self.toplevels_on_workspaces.contains(workspace))
