@@ -82,46 +82,12 @@ fn toplevel_on_output(app: &App, toplevel: &Toplevel, output: &wl_output::WlOutp
     }
 }
 
-/// Only the windows of one app, without the workspaces bar
-fn app_expose_surface<'a>(
-    app: &'a App,
-    surface: &'a LayerSurface,
-    window_id: window::Id,
-    rectangle_track: &rectangle_tracker::RectangleTracker<RectId>,
-) -> cosmic::Element<'a, Msg> {
-    let entries = app
-        .toplevels
-        .0
-        .iter()
-        .filter(|t| {
-            app.expose_app_id.as_ref() == Some(&t.info.app_id)
-                && toplevel_on_output(app, t, &surface.output)
-        })
-        .map(|t| toplevel_preview(t, false, window_id, rectangle_track))
-        .collect();
-    let toplevels = widget::mouse_area(
-        widget::container(crate::widgets::toplevels(entries))
-            .align_x(Alignment::Center)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(48),
-    )
-    .on_press(Msg::Close);
-    widget::container(widget::layer_container(toplevels))
-        .padding(app.panel_regions(&surface.output))
-        .into()
-}
-
 pub(crate) fn layer_surface<'a>(
     app: &'a App,
     surface: &'a LayerSurface,
     window_id: window::Id,
     rectangle_track: &rectangle_tracker::RectangleTracker<RectId>,
 ) -> cosmic::Element<'a, Msg> {
-    if crate::APP_EXPOSE {
-        return app_expose_surface(app, surface, window_id, rectangle_track);
-    }
-
     let mut drag_toplevel = None;
     let mut drag_workspace = None;
     match &app.drag_surface {
@@ -154,6 +120,12 @@ pub(crate) fn layer_surface<'a>(
     );
     let toplevels = toplevel_previews(
         app.toplevels.0.iter().filter(|i| {
+            if app.expose {
+                // Only the windows of one app, but from all workspaces
+                return app.expose_app_id.as_ref() == Some(&i.info.app_id)
+                    && toplevel_on_output(app, i, &surface.output);
+            }
+
             if !i.info.output.contains(&surface.output) {
                 return false;
             }
@@ -174,7 +146,10 @@ pub(crate) fn layer_surface<'a>(
         .workspaces
         .for_output(&surface.output)
         .find(|w| w.is_active());
-    let toplevels = if let Some(workspace) = first_active_workspace {
+    let toplevels = if app.expose {
+        // Shows windows from all workspaces, so a drop here doesn't mean "move to the active one"
+        toplevels
+    } else if let Some(workspace) = first_active_workspace {
         dnd_destination_for_target(
             DropTarget::OutputToplevels(workspace.handle().clone(), surface.output.clone()),
             toplevels,

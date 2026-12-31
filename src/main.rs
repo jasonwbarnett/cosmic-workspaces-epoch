@@ -69,7 +69,15 @@ struct CosmicWorkspacesConfig {
 #[derive(Parser, Debug, Clone)]
 #[command(author, version, about, long_about = None)]
 #[command(propagate_version = true)]
-pub struct Args {}
+pub struct Args {
+    /// Show the windows of all apps on the active workspace, instead of one app's windows
+    #[cfg(feature = "app-expose")]
+    #[arg(long)]
+    overview: bool,
+}
+
+/// Activation action sent to the running instance by `--overview`
+const OVERVIEW_ACTION: &str = "overview";
 
 #[derive(Default, Debug, Clone)]
 pub struct WorkspaceCommands;
@@ -77,7 +85,7 @@ pub struct WorkspaceCommands;
 #[allow(clippy::to_string_trait_impl)]
 impl ToString for WorkspaceCommands {
     fn to_string(&self) -> String {
-        String::new()
+        OVERVIEW_ACTION.to_string()
     }
 }
 
@@ -86,6 +94,10 @@ impl CosmicFlags for Args {
     type Args = Vec<String>;
 
     fn action(&self) -> Option<&WorkspaceCommands> {
+        #[cfg(feature = "app-expose")]
+        if self.overview {
+            return Some(&WorkspaceCommands);
+        }
         None
     }
 }
@@ -229,7 +241,10 @@ struct App {
     sub_ctr: u128,
     /// Window that most recently became activated
     last_activated: Option<ExtForeignToplevelHandleV1>,
-    /// App whose windows are shown, in the app expose variant
+    /// Whether to show one app's windows, rather than those on the active
+    /// workspace. Always false outside the app expose variant.
+    expose: bool,
+    /// App that was focused, in the app expose variant
     expose_app_id: Option<String>,
 }
 
@@ -312,11 +327,46 @@ impl App {
         }
     }
 
+    /// Open the view in the given mode, or close it if it already shows that.
+    /// Changing modes keeps the surfaces, so that only the windows change.
+    fn toggle_mode(&mut self, expose: bool) -> Task<cosmic::Action<Msg>> {
+        if !self.visible || self.expose == expose {
+            self.expose = expose;
+            return self.toggle();
+        }
+
+        // The focus may have changed since the view opened
+        if let Some(app_id) = self.focused_app_id() {
+            self.expose_app_id = Some(app_id);
+        }
+        if expose && self.expose_app_id.is_none() {
+            return Task::none();
+        }
+        self.expose = expose;
+        self.update_capture_filter();
+
+        // Forget where the previous mode's windows were
+        self.rects.retain(|id, _| id.toplevel_id.is_none());
+        self.sub_ctr += 1;
+        let active: Vec<_> = self
+            .workspaces
+            .0
+            .iter()
+            .filter(|w| w.is_active())
+            .map(|w| w.handle().id())
+            .collect();
+        Task::batch(
+            active
+                .into_iter()
+                .filter_map(|w| self.update_active_workspace(w)),
+        )
+    }
+
     fn show(&mut self) -> Task<cosmic::Action<Msg>> {
         if !self.visible {
             if APP_EXPOSE {
                 self.expose_app_id = self.focused_app_id();
-                if self.expose_app_id.is_none() {
+                if self.expose && self.expose_app_id.is_none() {
                     return Task::none();
                 }
                 if let Some(conn) = self.dbus_conn.clone() {
@@ -419,9 +469,10 @@ impl App {
 
     fn update_capture_filter(&mut self) {
         let mut capture_filter = backend::CaptureFilter::default();
-        if self.visible && APP_EXPOSE {
+        if self.visible {
+            // Set in both modes of the app expose variant, along with the
+            // filters below, so images are ready when changing modes
             capture_filter.toplevels_with_app_id = self.expose_app_id.clone();
-        } else if self.visible {
             capture_filter.workspaces_on_outputs =
                 self.outputs.iter().map(|x| x.handle.clone()).collect();
             capture_filter.toplevels_on_workspaces = self
@@ -526,7 +577,7 @@ impl App {
                             .as_ref()
                             .is_some_and(|t| *t == ext_foreign_toplevel_handle_v1.id()),
                     }) || id.id != *cur_window
-                        || (!APP_EXPOSE
+                        || (!self.expose
                             && id
                                 .workspaces_id
                                 .as_ref()
@@ -1089,7 +1140,7 @@ impl Application for App {
             Msg::PanelConfig(config) => {
                 self.panel_configs.insert(config.name.clone(), Some(config));
             }
-            Msg::ActionOnTyping(_) if APP_EXPOSE => {}
+            Msg::ActionOnTyping(_) if self.expose => {}
             Msg::ActionOnTyping(input) => {
                 let cmd = match self.conf.workspace_config.action_on_typing {
                     cosmic_comp_config::workspace::Action::None => return Task::none(),
@@ -1121,10 +1172,14 @@ impl Application for App {
         Task::none()
     }
     fn dbus_activation(&mut self, msg: dbus_activation::Message) -> Task<cosmic::Action<Msg>> {
-        if let dbus_activation::Details::Activate = msg.msg {
-            self.toggle()
-        } else {
-            Task::none()
+        match msg.msg {
+            dbus_activation::Details::Activate => self.toggle_mode(APP_EXPOSE),
+            dbus_activation::Details::ActivateAction { action, .. }
+                if APP_EXPOSE && action == OVERVIEW_ACTION =>
+            {
+                self.toggle_mode(false)
+            }
+            _ => Task::none(),
         }
     }
 
